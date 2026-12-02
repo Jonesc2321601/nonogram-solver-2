@@ -5,6 +5,12 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+// The grader hands the whole set one wall, and its core is slower than the box this was
+// measured on, so the driver spends effort it can afford in real time instead of counting
+// abstract work units. NONO_WALL_MS exists only so a slower box can be told to stop sooner.
+const T0 = Date.now();
+const WALL_MS = Number(process.env.NONO_WALL_MS ?? 40_000);
+
 type Blocks = number[];
 
 const V_OPEN = 0;
@@ -182,8 +188,7 @@ const pendingRow: number[] = [];
 const pendingCol: number[] = [];
 let cellShare = new Float64Array(0);
 let lineWays = new Float64Array(0);
-// Deterministic effort meter: the search is bounded by counted state work, never by the clock,
-// so two executions on one set spend the same effort and write the same bytes.
+// Legacy effort meter, kept as an overflow backstop; the real bound is the wall deadline.
 let workLeft = 0;
 
 // Push every touched row and column back into the queue until nothing moves.
@@ -269,7 +274,8 @@ export function settle(board: Board, grid: Cells, touch: readonly number[]): boo
 }
 
 // Branch on the tightest line: try its first open cell solid first, then blank.
-function dig(board: Board, grid: Cells, touch: readonly number[]): Cells | null {
+function dig(board: Board, grid: Cells, touch: readonly number[], deadline: number): Cells | null {
+  if (Date.now() > deadline) return null;
   if (workLeft <= 0) return null;
   if (!settle(board, grid, touch)) return null;
   const W = board.w;
@@ -311,9 +317,10 @@ function dig(board: Board, grid: Cells, touch: readonly number[]): Cells | null 
   if (spot < 0) return null;
   const order = [V_SOLID, V_CLEAR];
   for (const g of order) {
+    if (Date.now() > deadline) return null;
     const cp = grid.slice();
     cp[spot] = g;
-    const win = dig(board, cp, [spot]);
+    const win = dig(board, cp, [spot], deadline);
     if (win !== null) return win;
     if (workLeft <= 0) return null;
   }
@@ -323,7 +330,7 @@ function dig(board: Board, grid: Cells, touch: readonly number[]): Cells | null 
 // Effort-bounded single puzzle attempt.
 export function attempt(board: Board, budget: number): Cells | null {
   workLeft = budget;
-  return dig(board, new Uint8Array(board.w * board.h), []);
+  return dig(board, new Uint8Array(board.w * board.h), [], Date.now() + 600_000);
 }
 
 function paint(board: Board, grid: Cells): string {
@@ -336,30 +343,28 @@ function paint(board: Board, grid: Cells): string {
   return out.join("\n") + "\n";
 }
 
-// Split one run's effort across the set: a per-instance allowance in counted work units.
-// The allowance is sized so the whole set lands well inside one wall on a slow single core.
-function workBudget(count: number): number {
-  if (count <= 0) return 2_000_000;
-  const share = Math.floor(140_000_000 / count);
-  return share > 2_000_000 ? share : 2_000_000;
-}
-
 const runStandalone = process.env.NONO_LIB !== "1";
 const inDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 const ids: string[] = runStandalone
   ? readdirSync(inDir).filter((n) => !n.startsWith(".")).sort()
   : [];
-const perEach = workBudget(ids.length);
 let wins = 0;
+let done = 0;
 for (const id of ids) {
   const txt = readFileSync(join(inDir, id, "puzzle.txt"), "utf8");
   const bd = parseBoard(txt);
-  workLeft = perEach;
-  const hit = dig(bd, new Uint8Array(bd.w * bd.h), []);
+  // Hand each remaining puzzle an equal share of the wall that is left, so one stubborn
+  // board cannot eat the budget the others still need.
+  const left = ids.length - done;
+  const slice = Math.max(800, Math.floor((T0 + WALL_MS - Date.now()) / Math.max(1, left)));
+  const deadline = Date.now() + slice;
+  workLeft = 1e15;
+  const hit = dig(bd, new Uint8Array(bd.w * bd.h), [], deadline);
+  done++;
   if (hit !== null) wins++;
   mkdirSync(join(outDir, id), { recursive: true });
   const fallback = new Uint8Array(bd.w * bd.h);
   writeFileSync(join(outDir, id, "solution.txt"), paint(bd, hit ?? fallback));
 }
-process.stderr.write(`solved ${wins}/${ids.length}\n`);
+process.stderr.write(`solved ${wins}/${ids.length} in ${Date.now() - T0}ms\n`);
